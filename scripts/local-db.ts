@@ -49,8 +49,22 @@ export async function startLocalDb(opts: { dir: string; port: number; persistent
   const user = 'eisenmail';
   const password = 'local-only';
   const dir = path.resolve(opts.dir);
+  // A data folder from another major version cannot be opened. It is local dev data (seed.ts makes
+  // it again), so it is set aside, not deleted, and a fresh one is made.
+  const versionFile = path.join(dir, 'PG_VERSION');
+  const pkg = JSON.parse(fs.readFileSync(new URL('../node_modules/embedded-postgres/package.json', import.meta.url), 'utf8')) as { version: string };
+  const major = pkg.version.split('.')[0];
+  if (fs.existsSync(versionFile)) {
+    const found = fs.readFileSync(versionFile, 'utf8').trim();
+    if (found !== major) {
+      const aside = `${dir}-postgres-${found}`;
+      fs.rmSync(aside, { recursive: true, force: true });
+      fs.renameSync(dir, aside);
+      console.log(`local database: PostgreSQL ${found} data set aside in ${aside}; starting a fresh PostgreSQL ${major} one`);
+    }
+  }
   const server = new EmbeddedPostgres({ databaseDir: dir, user, password, port: opts.port, persistent: opts.persistent, onLog: () => {}, onError: () => {} });
-  const fresh = !fs.existsSync(path.join(dir, 'PG_VERSION'));
+  const fresh = !fs.existsSync(versionFile);
   // A previous run that was killed hard can leave its postgres behind: reuse it instead of failing.
   const alreadyUp = !fresh && (await canConnect(opts.port, user, password));
   if (!alreadyUp) {

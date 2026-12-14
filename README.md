@@ -235,7 +235,7 @@ Found a problem? See the reporting section of [SECURITY.md](SECURITY.md).
 
 ## Run it locally
 
-Needs Node 26 or later, and [uv](https://docs.astral.sh/uv/) 0.13.9 or later for the Python tests (it fetches
+Needs Node 26 or later, and [uv](https://docs.astral.sh/uv/) 0.13.15 or later for the Python tests (it fetches
 Python 3.15 itself). No Docker, no AWS account, no system PostgreSQL.
 
 ```bash
