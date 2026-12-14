@@ -49,13 +49,16 @@ export function serveStatic(root: string): Koa.Middleware {
   const assets = scan(root);
   const index = assets.get('/index.html');
   if (!index) throw new Error(`${root}/index.html not found: run "npm run build" first`);
+  // index.html is the public page, already rendered (scripts/prerender.ts); every other page gets
+  // the empty shell, app.html. CloudFront does the same in front of S3 (infra/app.yml, SiteRouter).
+  const shell = assets.get('/app.html') ?? index;
   return async (ctx, next) => {
     if (ctx.method !== 'GET' && ctx.method !== 'HEAD') return next();
     if (ctx.path.startsWith('/api/') || ctx.path.startsWith('/public/')) return next();
-    const asset = ctx.path === '/' ? undefined : assets.get(ctx.path);
-    if (asset && asset !== index) {
+    const asset = ctx.path === '/' ? index : assets.get(ctx.path);
+    if (asset && asset !== index && asset !== shell) {
       ctx.type = asset.type;
-      const fresh = ctx.path === '/sw.js' || ctx.path === '/manifest.webmanifest';
+      const fresh = ctx.path === '/sw.js' || ctx.path === '/manifest.webmanifest' || ctx.path === '/theme.js';
       ctx.set('Cache-Control', asset.immutable ? 'public, max-age=31536000, immutable' : fresh ? 'no-cache' : 'public, max-age=3600');
       if (ctx.path === '/sw.js') ctx.set('Service-Worker-Allowed', '/');
       ctx.body = asset.body;
@@ -63,8 +66,9 @@ export function serveStatic(root: string): Koa.Middleware {
     }
     // A missing hashed asset must be a 404, not the app shell.
     if (ctx.path.startsWith('/assets/')) return next();
-    ctx.type = index.type;
+    const page = ctx.path === '/' || ctx.path === '/index.html' ? index : shell;
+    ctx.type = page.type;
     ctx.set('Cache-Control', 'no-cache');
-    ctx.body = index.body;
+    ctx.body = page.body;
   };
 }

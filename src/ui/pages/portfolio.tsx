@@ -217,7 +217,8 @@ export default function Portfolio() {
       </main>
 
       <footer className="text-muted-foreground mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-6 py-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-sm">
-        <span>© {new Date().getFullYear()} Sam Eisenberg</span>
+        {/* rendered at build time: in a new year the browser's year replaces it without a mismatch warning */}
+        <span suppressHydrationWarning>© {new Date().getFullYear()} Sam Eisenberg</span>
         <a href={REPO} rel="noopener noreferrer" target="_blank" className="hover:text-foreground inline-flex items-center gap-1.5">
           <CodeXml className="size-3.5" /> How this site is built
         </a>

@@ -470,6 +470,13 @@ through DNS, and `.dev` domains are only ever reached over HTTPS.
      --capabilities CAPABILITY_NAMED_IAM --parameter-overrides SiteOrigins="https://eisenberg.dev"
    ```
 
+   This also puts CloudFront in front of the site (`UseCloudFront`, on by default), which takes
+   10 to 20 minutes the first time. The public page and the web app's files then come from an S3
+   bucket at the edge, so a first visit never waits for the web function to start; `/api` and
+   `/public` go on to the function. Until the next Deploy run has put the files in that bucket,
+   CloudFront gets the pages from the web function instead, so nothing is broken in between.
+   `UseCloudFront=false` puts the domain straight on API Gateway again.
+
 4. Open `https://eisenberg.dev/api/health`, and `https://www.eisenberg.dev/`, which must land
    on the bare domain. Then add your passkeys again: a passkey belongs to
    the site's address, so one made on the temporary address does not work here.
@@ -547,6 +554,7 @@ At list prices in us-east-1, for one person's mail, roughly 12 US dollars a mont
 | Alarms and the one custom metric | 0 to 1.00 |
 | Route 53 hosted zone | 0.50 per domain |
 | Lambda, API Gateway, S3, SES, the 15 minute schedule | cents at personal volume |
+| CloudFront | 0: its always-free allowance is 1 TB and 10 million requests a month |
 
 A new account may also get free tier credits that cover part of this. There is no NAT gateway,
 load balancer or managed database in this design. The instance runs with standard CPU credits, so
@@ -563,6 +571,9 @@ aws ses set-active-receipt-rule-set
 ```bash
 aws cloudformation delete-stack --stack-name eisenmail
 ```
+
+The site bucket stays, like the other buckets. It only holds the built web app; remove it with
+`aws s3 rb s3://eisenmail-site-<account id> --force`.
 
 Copy off anything you want to keep first ([BACKUP-AND-MIGRATION.md](BACKUP-AND-MIGRATION.md)).
 The database host is protected against termination. Lift that (find `INSTANCE_ID` as in step 8),

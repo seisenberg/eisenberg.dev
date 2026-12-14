@@ -1,49 +1,25 @@
-import { StrictMode, Suspense, lazy } from "react";
-import { createRoot } from "react-dom/client";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { StrictMode } from "react";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { BrowserRouter } from "react-router";
 import "./index.css";
-import Portfolio from "./pages/portfolio";
+import { App, newQueryClient } from "./app";
 
-// The private area is a separate chunk: visitors to the public page never download it.
-const Login = lazy(() => import("./pages/login"));
-const PrivateArea = lazy(() => import("./pages/private-area"));
-
-// Follow the system appearance, like a native app.
+// Follow the system appearance, like a native app. (public/theme.js sets it before the first
+// paint; this keeps it in step when the system switches.)
 const media = window.matchMedia("(prefers-color-scheme: dark)");
 const syncTheme = () => document.documentElement.classList.toggle("dark", media.matches);
 syncTheme();
 media.addEventListener("change", syncTheme);
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 10_000,
-      // Retry network and server errors, never 4xx.
-      retry: (count, error) => {
-        const status = (error as { status?: number }).status ?? 0;
-        return count < 2 && (status === 0 || status >= 500);
-      },
-    },
-  },
-});
-
-createRoot(document.getElementById("root")!).render(
+const root = document.getElementById("root")!;
+const tree = (
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <Suspense fallback={null}>
-          <Routes>
-            <Route path="/" element={<Portfolio />} />
-            <Route path="/login" element={<Login />} />
-            <Route path="/mail/*" element={<PrivateArea section="mail" />} />
-            <Route path="/people/*" element={<PrivateArea section="people" />} />
-            <Route path="/files" element={<PrivateArea section="files" />} />
-            <Route path="/codes" element={<PrivateArea section="codes" />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </BrowserRouter>
-    </QueryClientProvider>
-  </StrictMode>,
+    <BrowserRouter>
+      <App queryClient={newQueryClient()} />
+    </BrowserRouter>
+  </StrictMode>
 );
+// index.html holds the public page already rendered at build time (scripts/prerender.ts): React
+// takes that markup over instead of drawing it again. Every other page (app.html) starts empty.
+if (root.hasChildNodes()) hydrateRoot(root, tree);
+else createRoot(root).render(tree);

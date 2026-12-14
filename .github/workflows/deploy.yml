@@ -1,14 +1,15 @@
 name: Deploy
 
 # Builds both container images, pushes them to ECR and points the two Lambda functions at them.
+# Then, with CloudFront in front (infra/app.yml, UseCloudFront), publishes the site's files to S3.
 #
 # Security model (see docs/SETUP.md):
 # - No long-lived AWS keys exist anywhere. The job exchanges a GitHub OIDC token for short-lived
 #   credentials of one IAM role, whose trust policy only accepts this repository's `production`
 #   environment. Restrict that environment to the main branch in the repository settings.
-# - The role can push images to one ECR repository, update the code of two functions and call the
-#   web function (for the health check after an update). It cannot read mail, files, secrets or
-#   change IAM.
+# - The role can push images to one ECR repository, update the code of two functions, call the
+#   web function (for the health check after an update), upload to the site bucket and clear
+#   CloudFront's copies of the pages. It cannot read mail, files, secrets or change IAM.
 # - Nothing here runs for pull requests.
 on:
   push:
@@ -44,6 +45,7 @@ jobs:
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'eisenmail' }}
       WEB_FUNCTION: ${{ vars.WEB_FUNCTION || 'eisenmail-web' }}
       INBOX_FUNCTION: ${{ vars.INBOX_FUNCTION || 'eisenmail-inbox' }}
+      APP_STACK: ${{ vars.APP_STACK || 'eisenmail' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,3 +165,44 @@ jobs:
           else
             not_yet "$INBOX_FUNCTION"
           fi
+
+      # ---- the site behind CloudFront: the same build as in the web image, from the same lock file
+      - name: Node version of the container image
+        id: runtime
+        run: |
+          version=$(sed -n 's/^FROM node:\([0-9][0-9.]*\).*/\1/p' Dockerfile.node | head -n 1)
+          test -n "$version"
+          echo "node=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.runtime.outputs.node }}
+          cache: npm
+      - name: Build the site
+        run: npm ci && npm run build:ui
+      - name: Publish the site and refresh CloudFront
+        run: |
+          set -euo pipefail
+          if ! outputs=$(aws cloudformation describe-stacks --stack-name "$APP_STACK" --query "Stacks[0].Outputs" --output json); then
+            echo "::error::Could not read the outputs of the stack $APP_STACK. Is the bootstrap stack up to date (docs/SETUP.md, step 3: the deploy role needs cloudformation:DescribeStacks)?"
+            exit 1
+          fi
+          bucket=$(jq -r '.[]? | select(.OutputKey == "SiteBucketName") | .OutputValue' <<<"$outputs")
+          distribution=$(jq -r '.[]? | select(.OutputKey == "SiteDistributionId") | .OutputValue' <<<"$outputs")
+          if [[ -z $bucket || -z $distribution ]]; then
+            echo "::notice::No CloudFront in front of the site (UseCloudFront=false, or no DomainName): the web function serves the pages itself."
+            exit 0
+          fi
+          upload() { aws s3 cp "$@" --only-show-errors; }
+          # Hashed files first, and never deleted: a page still open in a browser loads its older
+          # chunks from here. Then the other files, and the pages last, when all they need is there.
+          upload dist/assets "s3://$bucket/assets" --recursive --cache-control "public, max-age=31536000, immutable"
+          upload dist "s3://$bucket" --recursive --exclude "assets/*" --exclude "*.html" --exclude sw.js --exclude theme.js --exclude manifest.webmanifest --cache-control "public, max-age=3600"
+          for file in sw.js theme.js; do
+            upload "dist/$file" "s3://$bucket/$file" --cache-control no-cache --content-type "text/javascript; charset=utf-8"
+          done
+          upload dist/manifest.webmanifest "s3://$bucket/manifest.webmanifest" --cache-control no-cache --content-type application/manifest+json
+          for file in app.html index.html; do
+            upload "dist/$file" "s3://$bucket/$file" --cache-control no-cache --content-type "text/html; charset=utf-8"
+          done
+          aws cloudfront create-invalidation --distribution-id "$distribution" --paths "/*" --query Invalidation.Id --output text >/dev/null
+          echo "The site is in s3://$bucket; CloudFront $distribution is dropping its old copies."

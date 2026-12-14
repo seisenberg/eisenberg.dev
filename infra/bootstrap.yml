@@ -135,6 +135,25 @@ Resources:
                 Effect: Allow
                 Action: lambda:InvokeFunction
                 Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-web"
+              # The site behind CloudFront (infra/app.yml, UseCloudFront): the deploy reads the
+              # bucket and distribution from the application stack's outputs, uploads the built
+              # files and clears CloudFront's copies of the pages. It cannot delete anything.
+              - Sid: FindSite
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}/*"
+              - Sid: ListSite
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-site-${AWS::AccountId}"
+              - Sid: PublishSite
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-site-${AWS::AccountId}/*"
+              - Sid: RefreshSite
+                Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*"
 
   # ---- container registry -------------------------------------------------------------------------
   Registry:

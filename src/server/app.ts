@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import Koa from 'koa';
 import Router from '@koa/router';
 import { bodyParser } from '@koa/bodyparser';
-import config from './config.js';
+import crypto from 'node:crypto';
+import config, { EDGE_SECRET_HEADER } from './config.js';
 import * as auth from './auth.js';
 import { noteActivity, query } from './db.js';
 import { ingestPending } from './ingest.js';
@@ -28,9 +29,9 @@ export interface AppOptions {
   frontend?: Koa.Middleware;
 }
 
-function contentSecurityPolicy(dev: boolean): string {
+/** The site's Content-Security-Policy. CloudFront sends the same one (infra/app.yml, SiteHeaders). */
+export function contentSecurityPolicy(dev: boolean, f: typeof config.files = config.files): string {
   const connect = ["'self'"];
-  const f = config.files;
   if (f.driver === 's3' && f.privateBucket) {
     // Browser uploads go straight to S3 with a presigned URL.
     if (f.privateBucket.includes('.')) connect.push(`https://s3.${f.region}.amazonaws.com`);
@@ -108,6 +109,20 @@ export function createApp(options: AppOptions = {}): Koa {
         ctx.body = { error: 'Something went wrong' };
       }
     }
+  });
+
+  // ---- behind CloudFront, only CloudFront gets in ----------------------------------------------
+  // The API Gateway address must stay reachable for CloudFront, so anyone could call it directly
+  // and claim any visitor address. With EDGE_SECRET set, a request without CloudFront's secret
+  // header is refused. The two health checks stay open: the Lambda adapter and the deploy call
+  // them without going through CloudFront, and they reveal nothing.
+  app.use((ctx, next) => {
+    if (!config.edgeSecret || ctx.path === '/health' || ctx.path === '/api/health') return next();
+    const expected = Buffer.from(config.edgeSecret);
+    const given = Buffer.from(ctx.get(EDGE_SECRET_HEADER));
+    if (given.length === expected.length && crypto.timingSafeEqual(given, expected)) return next();
+    ctx.status = 403;
+    ctx.body = { error: 'Forbidden' };
   });
 
   // ---- www: the site under its "www." name answers with a permanent redirect to the real one ---

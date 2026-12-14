@@ -17,7 +17,7 @@ Metadata:
       - Label: { default: Your own database instead (only with UseDatabaseStack=false; leave TunnelHost empty for a direct connection) }
         Parameters: [TunnelHost, TunnelHostKey, DbHost, DbPort, DbSslMode]
       - Label: { default: Web site }
-        Parameters: [DomainName, CertificateArn, HostedZoneId, WwwRedirect, TrustedProxyHops, WebConcurrency]
+        Parameters: [DomainName, CertificateArn, HostedZoneId, WwwRedirect, UseCloudFront, TrustedProxyHops, WebConcurrency]
       - Label: { default: Push notifications (optional) }
         Parameters: [VapidPublicKey, VapidPrivateKeyParameter]
       - Label: { default: Images }
@@ -142,10 +142,20 @@ Parameters:
       Route 53 hosted zone of DomainName (the HostedZoneId output of its infra/domain.yml stack).
       When given, the stack creates the record that points the domain at the site. Leave empty
       if the domain's DNS is somewhere else and you add that record yourself.
+  UseCloudFront:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With DomainName: serve the site through CloudFront. The public page and the web app's files
+      come from an S3 bucket at the edge (no Lambda start for a visitor), /api and /public go on to
+      the web function. "false" puts the domain straight on API Gateway again, as before.
   TrustedProxyHops:
     Type: Number
     Default: 1
-    Description: 1 for API Gateway alone. 2 if you later put CloudFront in front.
+    Description: >-
+      Only without CloudFront: the proxies in front of the web function (1 for API Gateway). With
+      CloudFront the visitor's address comes from CloudFront itself and this is not used.
   WebConcurrency:
     Type: Number
     Default: 0
@@ -173,6 +183,12 @@ Conditions:
   HasDomainZone: !And [!Not [!Equals [!Ref DomainName, ""]], !Not [!Equals [!Ref HostedZoneId, ""]]]
   HasWww: !And [!Not [!Equals [!Ref DomainName, ""]], !Equals [!Ref WwwRedirect, "true"]]
   HasWwwZone: !And [!Not [!Equals [!Ref DomainName, ""]], !Equals [!Ref WwwRedirect, "true"], !Not [!Equals [!Ref HostedZoneId, ""]]]
+  HasCloudFront: !And [!Not [!Equals [!Ref DomainName, ""]], !Equals [!Ref UseCloudFront, "true"]]
+  HasCloudFrontZone: !And [!Condition HasCloudFront, !Not [!Equals [!Ref HostedZoneId, ""]]]
+  HasCloudFrontWwwZone: !And [!Condition HasCloudFront, !Condition HasWwwZone]
+  # the domain straight on API Gateway (UseCloudFront=false)
+  HasApiDomain: !And [!Condition HasDomain, !Not [!Condition HasCloudFront]]
+  HasApiWww: !And [!Condition HasWww, !Not [!Condition HasCloudFront]]
   HasPush: !Not [!Equals [!Ref VapidPublicKey, ""]]
   HasOwnerAddresses: !Not [!Equals [!Ref OwnerAddresses, ""]]
   HasDefaultFrom: !Not [!Equals [!Ref DefaultFrom, ""]]
@@ -239,6 +255,9 @@ Resources:
           DEFAULT_FROM: !If [HasDefaultFrom, !Ref DefaultFrom, !Ref "AWS::NoValue"]
           PUBLIC_ORIGIN: !If [HasDomain, !Sub "https://${DomainName}", !Ref "AWS::NoValue"]
           TRUSTED_PROXY_HOPS: !Ref TrustedProxyHops
+          # With CloudFront: the value it adds to every request it forwards (SiteDistribution).
+          # Requests without it are refused, so nobody can skip CloudFront and claim any address.
+          EDGE_SECRET: !If [HasCloudFront, !Select [2, !Split ["/", !Ref "AWS::StackId"]], !Ref "AWS::NoValue"]
           POSTGRES_DB_HOST: !Ref DbHost
           POSTGRES_DB_PORT: !Ref DbPort
           POSTGRES_DB_NAME: !Ref DbName
@@ -283,8 +302,10 @@ Resources:
       Name: !Ref ProjectName
       ProtocolType: HTTP
       Target: !GetAtt WebFunction.Arn
-      # with a custom domain, the generated execute-api URL is switched off
-      DisableExecuteApiEndpoint: !If [HasDomain, true, false]
+      # With the domain straight on API Gateway, the generated execute-api URL is switched off.
+      # CloudFront needs it as its origin; the web function then refuses requests that did not
+      # come through CloudFront (EDGE_SECRET).
+      DisableExecuteApiEndpoint: !If [HasApiDomain, true, false]
 
   # One line per request: who asked for what, and what came back. When the site alarm fires,
   # "lambda" holds the reason for errors the app never saw (a throttled or failed invocation).
@@ -319,7 +340,7 @@ Resources:
 
   HttpDomain:
     Type: AWS::ApiGatewayV2::DomainName
-    Condition: HasDomain
+    Condition: HasApiDomain
     Metadata:
       cfn-lint:
         config:
@@ -333,7 +354,7 @@ Resources:
 
   HttpDomainMapping:
     Type: AWS::ApiGatewayV2::ApiMapping
-    Condition: HasDomain
+    Condition: HasApiDomain
     DependsOn: HttpApiThrottle
     Properties:
       ApiId: !Ref HttpApi
@@ -341,7 +362,8 @@ Resources:
       Stage: $default
 
   # The domain points at the site (an alias: no address to keep up to date, and it works at the
-  # top of a domain, where a CNAME is not allowed).
+  # top of a domain, where a CNAME is not allowed): CloudFront, or API Gateway without it. The
+  # same record either way, so switching UseCloudFront changes it in place.
   HttpDomainAlias:
     Type: AWS::Route53::RecordSet
     Condition: HasDomainZone
@@ -349,17 +371,27 @@ Resources:
       HostedZoneId: !Ref HostedZoneId
       Name: !Ref DomainName
       Type: A
-      AliasTarget:
-        DNSName: !GetAtt HttpDomain.RegionalDomainName
-        HostedZoneId: !GetAtt HttpDomain.RegionalHostedZoneId
-        EvaluateTargetHealth: false
+      AliasTarget: !If
+        - HasCloudFront
+        - { DNSName: !GetAtt SiteDistribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2, EvaluateTargetHealth: false }
+        - { DNSName: !GetAtt HttpDomain.RegionalDomainName, HostedZoneId: !GetAtt HttpDomain.RegionalHostedZoneId, EvaluateTargetHealth: false }
+
+  # CloudFront answers on IPv6 too.
+  SiteAliasIpv6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasCloudFrontZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget: { DNSName: !GetAtt SiteDistribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2, EvaluateTargetHealth: false }
 
   # www.<domain>: the same API under a second name. The server answers requests for that name
   # with a permanent redirect to the site (src/server/app.ts), so bookmarks and typed addresses
   # with "www." arrive where they should, over HTTPS, instead of at a certificate error.
   HttpWwwDomain:
     Type: AWS::ApiGatewayV2::DomainName
-    Condition: HasWww
+    Condition: HasApiWww
     Metadata:
       cfn-lint:
         config:
@@ -373,7 +405,7 @@ Resources:
 
   HttpWwwDomainMapping:
     Type: AWS::ApiGatewayV2::ApiMapping
-    Condition: HasWww
+    Condition: HasApiWww
     DependsOn: HttpApiThrottle
     Properties:
       ApiId: !Ref HttpApi
@@ -387,10 +419,223 @@ Resources:
       HostedZoneId: !Ref HostedZoneId
       Name: !Sub "www.${DomainName}"
       Type: A
-      AliasTarget:
-        DNSName: !GetAtt HttpWwwDomain.RegionalDomainName
-        HostedZoneId: !GetAtt HttpWwwDomain.RegionalHostedZoneId
-        EvaluateTargetHealth: false
+      AliasTarget: !If
+        - HasCloudFront
+        - { DNSName: !GetAtt SiteDistribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2, EvaluateTargetHealth: false }
+        - { DNSName: !GetAtt HttpWwwDomain.RegionalDomainName, HostedZoneId: !GetAtt HttpWwwDomain.RegionalHostedZoneId, EvaluateTargetHealth: false }
+
+  SiteWwwAliasIpv6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasCloudFrontWwwZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "www.${DomainName}"
+      Type: AAAA
+      AliasTarget: { DNSName: !GetAtt SiteDistribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2, EvaluateTargetHealth: false }
+
+  # ---- CloudFront: the site from S3 at the edge, /api and /public on to the web function -----------
+  # The public page is a file, already rendered (scripts/prerender.ts): a first visit never waits
+  # for the web function to start. The deploy workflow uploads dist/ here.
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    # Kept when the stack goes, like the other buckets; its files are rebuilt by every deploy.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-site-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  # Only this distribution may read the bucket, and only over TLS.
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: HasCloudFront
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudFrontReads
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt SiteBucket.Arn, !Sub "${SiteBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  SiteOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: HasCloudFront
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ProjectName}-site"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Runs at the edge before every request (tested in test/edge.test.ts):
+  # - www.<domain>: a permanent redirect to the site, keeping path and query
+  # - /api and /public: on to the web function, with the visitor's address as CloudFront saw it
+  #   (EDGE_VIEWER_IP_HEADER in src/server/config.ts; whatever the visitor sent there is replaced)
+  # - "/" is the rendered public page; a file name is that file; every other path is the web app
+  SiteRouter:
+    Type: AWS::CloudFront::Function
+    Condition: HasCloudFront
+    Properties:
+      Name: !Sub "${ProjectName}-site-router"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: www redirect, visitor address for the API, web app pages
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+          var host = request.headers.host ? request.headers.host.value.toLowerCase() : '';
+          if (host === 'www.${DomainName}') {
+            var query = [];
+            for (var name in request.querystring) {
+              var entry = request.querystring[name];
+              var values = entry.multiValue ? entry.multiValue : [entry];
+              for (var i = 0; i < values.length; i++) query.push(values[i].value === '' ? name : name + '=' + values[i].value);
+            }
+            var get = request.method === 'GET' || request.method === 'HEAD';
+            return {
+              statusCode: get ? 301 : 308,
+              statusDescription: get ? 'Moved Permanently' : 'Permanent Redirect',
+              headers: {
+                location: { value: 'https://${DomainName}' + uri + (query.length ? '?' + query.join('&') : '') },
+                'cache-control': { value: 'public, max-age=86400' }
+              }
+            };
+          }
+          if (uri.indexOf('/api/') === 0 || uri.indexOf('/public/') === 0) {
+            request.headers['x-eisenmail-viewer-ip'] = { value: event.viewer.ip };
+            return request;
+          }
+          if (uri === '/') request.uri = '/index.html';
+          else if (uri.indexOf('/assets/') !== 0 && uri.indexOf('/icons/') !== 0 && !/^\/[^\/]+\.[a-z0-9]+$/.test(uri)) request.uri = '/app.html';
+          return request;
+        }
+
+  # The same headers the web function sets on its own pages (contentSecurityPolicy in
+  # src/server/app.ts; test/edge.test.ts keeps the two in step).
+  SiteHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: HasCloudFront
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${ProjectName}-site-headers"
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: !Sub
+              - "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://${FilesBucket}.s3.${AWS::Region}.amazonaws.com https://${FilesBucket}.s3.amazonaws.com; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+              - FilesBucket: !ImportValue { "Fn::Sub": "${ProjectName}-files-bucket" }
+          ContentTypeOptions: { Override: true }
+          FrameOptions: { FrameOption: DENY, Override: true }
+          ReferrerPolicy: { ReferrerPolicy: no-referrer, Override: true }
+          StrictTransportSecurity: { AccessControlMaxAgeSec: 63072000, IncludeSubdomains: true, Override: true }
+        CustomHeadersConfig:
+          Items:
+            - { Header: Cross-Origin-Opener-Policy, Value: same-origin, Override: true }
+            - { Header: Cross-Origin-Resource-Policy, Value: same-origin, Override: true }
+            - { Header: Permissions-Policy, Value: "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()", Override: true }
+
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: HasCloudFront
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [W1030] # CertificateArn is empty only when this resource is not created
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ProjectName}: site files from S3, /api and /public from the web function"
+        Aliases: !If [HasWww, [!Ref DomainName, !Sub "www.${DomainName}"], [!Ref DomainName]]
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        # North America and Europe: the cheapest set of edge locations
+        PriceClass: PriceClass_100
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            S3OriginConfig: { OriginAccessIdentity: "" }
+            OriginAccessControlId: !GetAtt SiteOriginAccess.Id
+          - Id: api
+            DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+            OriginCustomHeaders:
+              # EDGE_SECRET of the web function: a value nobody outside this account knows
+              - HeaderName: x-eisenmail-edge
+                HeaderValue: !Select [2, !Split ["/", !Ref "AWS::StackId"]]
+        # Pages and files come from S3. One that is not there (before the first deploy has filled
+        # the bucket, say) comes from the web function instead, which serves the same build.
+        OriginGroups:
+          Quantity: 1
+          Items:
+            - Id: site-then-web
+              FailoverCriteria:
+                StatusCodes: { Quantity: 2, Items: [403, 404] }
+              Members:
+                Quantity: 2
+                Items: [{ OriginId: site }, { OriginId: api }]
+        DefaultCacheBehavior:
+          TargetOriginId: site-then-web
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+          ResponseHeadersPolicyId: !Ref SiteHeaders
+          FunctionAssociations:
+            - { EventType: viewer-request, FunctionARN: !GetAtt SiteRouter.FunctionMetadata.FunctionARN }
+        CacheBehaviors:
+          # The web function sets its own headers (attachments, for one, get a stricter policy).
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: false # the web function compresses its own answers
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+            FunctionAssociations:
+              - { EventType: viewer-request, FunctionARN: !GetAtt SiteRouter.FunctionMetadata.FunctionARN }
+          - PathPattern: /public/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: false
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+            FunctionAssociations:
+              - { EventType: viewer-request, FunctionARN: !GetAtt SiteRouter.FunctionMetadata.FunctionARN }
 
   # ---- inbox: SES receiving -> S3 -> Lambda ---------------------------------------------------------
   InboxFunction:
@@ -657,14 +902,22 @@ Outputs:
   DnsTarget:
     Condition: HasDomain
     Description: Point DomainName at this name (ALIAS/ANAME for an apex domain, CNAME for a subdomain).
-    Value: !GetAtt HttpDomain.RegionalDomainName
+    Value: !If [HasCloudFront, !GetAtt SiteDistribution.DomainName, !GetAtt HttpDomain.RegionalDomainName]
   DnsTargetHostedZoneId:
     Condition: HasDomain
     Description: Hosted zone id of DnsTarget, for a Route 53 alias record.
-    Value: !GetAtt HttpDomain.RegionalHostedZoneId
+    Value: !If [HasCloudFront, Z2FDTNDATAQYW2, !GetAtt HttpDomain.RegionalHostedZoneId]
   WwwDnsTarget:
     Condition: HasWww
     Description: Point www.<DomainName> at this name (a CNAME), when the DNS is not in Route 53.
-    Value: !GetAtt HttpWwwDomain.RegionalDomainName
+    Value: !If [HasCloudFront, !GetAtt SiteDistribution.DomainName, !GetAtt HttpWwwDomain.RegionalDomainName]
+  SiteBucketName:
+    Condition: HasCloudFront
+    Description: Where the deploy workflow puts the built site (dist/).
+    Value: !Ref SiteBucket
+  SiteDistributionId:
+    Condition: HasCloudFront
+    Description: The CloudFront distribution in front of the site; the deploy workflow clears its cache.
+    Value: !Ref SiteDistribution
   ReceiptRuleSetName:
     Value: !Ref ReceiptRuleSet

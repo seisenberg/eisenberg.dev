@@ -37,17 +37,16 @@ backups that can be restored anywhere.
                     │   ├─ relays replies back to the sender from the alias address      │
                     │   └─ web push to the installed app                                 │
                     └────────────────────────────────────────────────────────────────────┘
- browser ─https──▶ API Gateway ─▶ web lambda (node, Dockerfile.node, Lambda Web Adapter)
-                      ├─ /            public portfolio
-                      ├─ /mail        webmail (sign-in required)
-                      ├─ /files       file drop (sign-in required)
-                      └─ /public/<f>  files marked public
+ browser ─https──▶ CloudFront ─┬─ /, /mail, /files, …  the built web app, from S3 (the public
+                               │                        portfolio already rendered: no Lambda start)
+                               └─ /api, /public/<f> ─▶ API Gateway ─▶ web lambda (node,
+                                                       Dockerfile.node, Lambda Web Adapter)
 ```
 
 | Layer | Choices |
 | --- | --- |
 | Receiving | SES receipt rule, S3, Python 3.15 Lambda container |
-| Web | Koa on the AWS Lambda Web Adapter, API Gateway HTTP API |
+| Web | CloudFront and S3 for the pages (the public page rendered at build time), Koa on the AWS Lambda Web Adapter behind API Gateway HTTP API for the rest |
 | UI | React 19, Tailwind 4, shadcn/ui on Radix, TanStack Query, no client-side state library |
 | Data | PostgreSQL on a tiny EC2 instance, reached through an ssh tunnel that can only forward one port |
 | Delivery | GitHub Actions with OIDC (no stored AWS keys), CloudFormation for the account |

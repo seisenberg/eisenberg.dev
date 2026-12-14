@@ -21,9 +21,22 @@ after(async () => {
 const sidebar = () => page.evaluate(() => document.querySelector('nav[aria-label=Mailboxes]')!.textContent ?? '');
 
 test('public page, then sign-in is required for the private area', async () => {
+  // The public page arrives already rendered, so it shows before any script has run (and needs no
+  // server work: in production it is a file on CloudFront). Every other page is the empty shell.
+  const first = await (await fetch(`${e2e.base}/`)).text();
+  assert.match(first, /<div id="root"><!--\$--><div[^>]*>[\s\S]*Sam Eisenberg[\s\S]*Private area/);
+  const shell = await (await fetch(`${e2e.base}/mail`)).text();
+  assert.match(shell, /<div id="root"><\/div>/);
+  assert.equal(await (await fetch(`${e2e.base}/login`)).text(), shell);
   await page.goto(`${e2e.base}/`, { waitUntil: 'networkidle0' });
   assert.match(await bodyText(page), /Sam Eisenberg/);
   assert.ok(await page.$('a[href="https://github.com/seisenberg/eisenberg.dev"]'), 'links to the source');
+  // React took the page over: the link navigates inside the page (the marker survives) instead of
+  // loading a new one. A hydration mismatch would be a console error, caught by the last test.
+  await page.evaluate(() => ((window as unknown as { stayed: number }).stayed = 1));
+  await press(page, 'a', 'Sign in');
+  await page.waitForFunction(() => location.pathname === '/login');
+  assert.equal(await page.evaluate(() => (window as unknown as { stayed?: number }).stayed), 1, 'client-side navigation, not a reload');
   await page.goto(`${e2e.base}/mail`, { waitUntil: 'networkidle0' });
   await page.waitForSelector('#username');
   assert.equal(await page.evaluate(() => location.pathname), '/login');

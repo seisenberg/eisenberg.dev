@@ -458,6 +458,29 @@ test('client address: never a client-supplied entry; IPv6 bucketed by /64', asyn
   assert.equal(ipBucket('192.0.2.7'), '192.0.2.7');
 });
 
+test('behind CloudFront: only requests carrying its secret get in, and the visitor address is the one it measured', async () => {
+  const { clientIp } = await import('../src/server/auth.js');
+  const { default: config, EDGE_SECRET_HEADER, EDGE_VIEWER_IP_HEADER } = await import('../src/server/config.js');
+  const saved = config.edgeSecret;
+  try {
+    config.edgeSecret = 'test-edge-secret-0123456789';
+    // straight to the origin, without the secret (or with a wrong one): refused
+    assert.equal((await call('GET', '/api/auth/me')).status, 403);
+    assert.equal((await call('GET', '/api/auth/me', undefined, { headers: { [EDGE_SECRET_HEADER]: 'test-edge-secret-0123456780' } })).status, 403);
+    assert.equal((await call('GET', '/public/anything')).status, 403);
+    // the health checks stay open: the Lambda adapter and the deploy do not go through CloudFront
+    assert.notEqual((await call('GET', '/api/health')).status, 403);
+    assert.notEqual((await call('GET', '/health')).status, 403);
+    // through CloudFront: in
+    assert.equal((await call('GET', '/api/auth/me', undefined, { headers: { [EDGE_SECRET_HEADER]: config.edgeSecret } })).status, 200);
+    // the address comes from CloudFront's header, never from X-Forwarded-For
+    const ctx = (h: Record<string, string>) => ({ get: (n: string) => h[n] ?? '', socket: { remoteAddress: '10.1.2.3' } }) as never;
+    assert.equal(clientIp(ctx({ [EDGE_VIEWER_IP_HEADER]: '203.0.113.9', 'x-forwarded-for': '6.6.6.6, 130.176.1.1' })), '203.0.113.9');
+  } finally {
+    config.edgeSecret = saved;
+  }
+});
+
 test('parallel login guesses cannot exceed the limit', async () => {
   const results = await Promise.all(
     Array.from({ length: 20 }, (_, i) => call('POST', '/api/auth/login', { username: 'burst-target', password: `burst-guess-${i}-xx` }, { noCookie: true, headers: { 'x-forwarded-for': '198.51.100.250' } })),

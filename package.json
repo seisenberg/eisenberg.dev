@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "tsx scripts/dev.ts",
     "build": "npm run build:ui && npm run build:server",
-    "build:ui": "vite build",
+    "build:ui": "vite build && vite build --ssr src/ui/prerender.tsx --outDir build/ssr --emptyOutDir && tsx scripts/prerender.ts",
     "build:server": "tsc -p tsconfig.server.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.scripts.json",
     "start": "node build/server/main.js",

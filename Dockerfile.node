@@ -9,6 +9,7 @@ RUN npm ci
 COPY tsconfig.json tsconfig.server.json vite.config.ts index.html components.json ./
 COPY public ./public
 COPY src ./src
+COPY scripts/prerender.ts ./scripts/
 RUN npm run build && npm prune --omit=dev
 
 # The Lambda Web Adapter turns Lambda events into plain HTTP requests to the server below.

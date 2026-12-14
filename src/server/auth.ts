@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Context, Next } from 'koa';
 import { base32Decode, base32Encode, totpCode } from './otp.js';
-import config from './config.js';
+import config, { EDGE_VIEWER_IP_HEADER } from './config.js';
 import { query, tx, type Queryable } from './db.js';
 import { HttpError, type Viewer } from './mail.js';
 import type { SessionInfo, SessionUser } from '../shared/api.js';
@@ -82,6 +82,12 @@ export function totpUri(username: string, secretB32: string, issuer = 'eisenmail
  * that skipped a proxy) the socket address is used instead.
  */
 export function clientIp(ctx: Context): string {
+  // Behind CloudFront the request was checked to come from it (app.ts), and its edge function
+  // replaced whatever the visitor sent in this header with the address it measured itself.
+  if (config.edgeSecret) {
+    const viewer = ctx.get(EDGE_VIEWER_IP_HEADER).trim();
+    if (viewer) return ipBucket(viewer);
+  }
   const hops = Math.max(config.proxyHops, 1);
   const parts = ctx.get('x-forwarded-for').split(',').map((s) => s.trim()).filter(Boolean);
   const raw = parts.length >= hops ? parts[parts.length - hops] : (ctx.socket.remoteAddress ?? 'unknown');

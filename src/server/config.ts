@@ -14,6 +14,11 @@ function int(v: string | undefined, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/** Added by CloudFront to every request it forwards to this server (the value is EDGE_SECRET). */
+export const EDGE_SECRET_HEADER = 'x-eisenmail-edge';
+/** The visitor's address as CloudFront saw it, set by its edge function (never by the visitor). */
+export const EDGE_VIEWER_IP_HEADER = 'x-eisenmail-viewer-ip';
+
 export interface Config {
   production: boolean;
   port: number;
@@ -21,6 +26,12 @@ export interface Config {
   publicOrigin: string | null;
   /** How many reverse proxies sit in front (Lambda function URL = 1, CloudFront + function URL = 2). */
   proxyHops: number;
+  /**
+   * Set when CloudFront is the only way in (infra/app.yml): CloudFront adds this value to every
+   * request it forwards, and anything without it is refused. It also makes the visitor's address
+   * the one CloudFront measured (EDGE_VIEWER_IP_HEADER), instead of X-Forwarded-For.
+   */
+  edgeSecret: string | null;
   database: {
     host: string;
     port: number;
@@ -100,6 +111,7 @@ function load(): Config {
     port: int(env.PORT, 8080),
     publicOrigin: env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, '') || null,
     proxyHops: int(env.TRUSTED_PROXY_HOPS, 1),
+    edgeSecret: env.EDGE_SECRET?.trim() || null,
     database: {
       host: env.POSTGRES_DB_HOST ?? '127.0.0.1',
       port: int(env.POSTGRES_DB_PORT, 5432),
