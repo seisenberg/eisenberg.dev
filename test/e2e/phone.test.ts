@@ -124,9 +124,16 @@ test('the tab bar reaches Files and Codes in one tap; Files can take a photo', a
   const os = await import('node:os');
   const shot = `${os.tmpdir()}/image.jpg`;
   fs.writeFileSync(shot, Buffer.from('/9j/4AAQSkZJRgABAQ', 'base64'));
+  // the list has loaded (no spinner) before the "photo" is taken: nothing re-renders under it
+  await page.waitForFunction(() => !document.querySelector('.animate-spin'));
   const input = await page.$('input[aria-label="Take a photo"]');
   await (input as unknown as { uploadFile(p: string): Promise<void> }).uploadFile(shot);
-  await page.waitForFunction(() => /Photo \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}\.jpg/.test(document.body.innerText));
+  try {
+    await page.waitForFunction(() => /Photo \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}\.jpg/.test(document.body.innerText), { timeout: 20_000 });
+  } catch {
+    // say what the page showed instead (an error toast, an empty list), not only "timed out"
+    assert.fail(`the photo never appeared in the list. The page said: ${(await bodyText(page)).replace(/\s+/g, ' ').slice(0, 600)} | browser problems: ${JSON.stringify(problems)}`);
+  }
 
   await press(page, 'nav[aria-label=Sections] a', 'Codes', tap);
   await page.waitForFunction(() => location.pathname === '/codes' && document.body.innerText.includes('Add account'));
